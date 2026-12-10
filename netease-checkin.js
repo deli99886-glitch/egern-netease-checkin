@@ -1,4 +1,4 @@
-// 网易云音乐签到 · Egern 脚本 v15 (2026-11-20)
+// 网易云音乐签到 · Egern 脚本 v18 (2026-12-11)
 // 三个签到目标：积分/经验、云贝、VIP 成长值（黑胶乐签）
 // 明文 /api/ 路径可用，无需 weapi 加密
 
@@ -122,7 +122,6 @@ async function captureCookie(ctx) {
   }
 
   const f = fp(cookie);
-  const last = safeGetJSON(ctx, KEY_LAST_CAPTURE, {});
   const accounts = safeGetJSON(ctx, KEY_ACCOUNTS, {});
   const key = "acc_" + f;
   const changed = !accounts[key] || accounts[key].cookie !== cookie;
@@ -132,7 +131,16 @@ async function captureCookie(ctx) {
     name: accounts[key]?.name || "网易云账号",
     updated: Date.now(),
   };
-  ctx.storage.setJSON(KEY_ACCOUNTS, accounts);
+
+  // MUSIC_U 会轮换，同一账号会不断产生新 key。只保留最近 3 条，
+  // 防止存储里堆出同一账号的多代 Cookie，签到任务再逐条报失效。
+  const trimmed = {};
+  Object.entries(accounts)
+    .sort((a, b) => (b[1]?.updated || 0) - (a[1]?.updated || 0))
+    .slice(0, 3)
+    .forEach(([k, v]) => { trimmed[k] = v; });
+
+  ctx.storage.setJSON(KEY_ACCOUNTS, trimmed);
   ctx.storage.setJSON(KEY_LAST_CAPTURE, { f: f });
 
   if (changed) {
@@ -199,24 +207,47 @@ async function runScheduled(ctx) {
   const lines = [];
   let okCount = 0;
   let failCount = 0;
-  let firstOk = true;
+  let netCount = 0;
+  let removed = 0;
+  let detailAdded = false;
+  const seenUid = new Set();
 
   for (const k of keys) {
     const acc = accounts[k];
-    if (!acc || !acc.cookie) continue;
+    if (!acc || !acc.cookie) {
+      delete accounts[k];
+      removed++;
+      continue;
+    }
 
     // 验证登录态 + 取昵称
     const info = parseJSON(await httpRaw(ctx, "GET", ACCOUNT_URL, cookieHeaders(acc.cookie)));
-    if (info._err || info.code !== 200 || !(info.data && info.data.profile)) {
-      failCount++;
-      lines.push(`${acc.name || k}：Cookie 失效，请重新打开 App 登录`);
+
+    // 网络/非 JSON 错误：保留 Cookie，不当作失效
+    if (info._err) {
+      netCount++;
+      lines.push(`${acc.name || k}：网络异常，Cookie 已保留`);
       continue;
     }
-    const name = info.data.profile.nickname || acc.name || k;
-    if (acc.name !== name) {
-      accounts[k].name = name;
-      ctx.storage.setJSON(KEY_ACCOUNTS, accounts);
+
+    // 真失效：直接删掉，避免同一账号的旧 Cookie 每天重复刷屏
+    if (info.code !== 200 || !(info.data && info.data.profile)) {
+      delete accounts[k];
+      removed++;
+      continue;
     }
+
+    // 同一 userId 只签一次；重复条目删除
+    const uid = String(info.data.profile.userId || "");
+    if (uid && seenUid.has(uid)) {
+      delete accounts[k];
+      removed++;
+      continue;
+    }
+    if (uid) seenUid.add(uid);
+
+    const name = info.data.profile.nickname || acc.name || k;
+    if (acc.name !== name) acc.name = name;
 
     const parts = [];
     const daily = await signOne(ctx, acc.cookie, DAILY_URL, "POST");
@@ -230,15 +261,28 @@ async function runScheduled(ctx) {
     if (allOk) okCount++;
     else failCount++;
     lines.push(`${name}：${parts.join(" / ")}`);
-    if (!allOk && firstOk) {
+    if (!allOk && !detailAdded) {
       lines.push(`  明细 积分:${daily.msg} 云贝:${yunbei.msg} 成长值:${vip.msg}`);
-      firstOk = false;
+      detailAdded = true;
     }
   }
 
-  const head = failCount === 0 ? "全部签到成功" : `${okCount}/${okCount + failCount} 成功`;
+  // 一次性落盘：失效/重复条目已从 accounts 删除
+  ctx.storage.setJSON(KEY_ACCOUNTS, accounts);
+
+  const total = okCount + failCount + netCount;
+  let head;
+  if (total === 0) head = "Cookie 已失效";
+  else if (failCount === 0 && netCount === 0) head = "全部签到成功";
+  else head = `${okCount}/${total} 成功`;
+
+  if (removed) lines.push(`已清理 ${removed} 条失效/重复记录`);
+  if (total === 0) {
+    lines.push("请打开网易云 App 任意页面重新登录，触发一次 Cookie 捕获");
+  }
+
   const body = head + "\n" + lines.join("\n");
-  ctx.storage.setJSON(KEY_LAST_RESULT, { at: Date.now(), ok: okCount, fail: failCount, body: body });
+  ctx.storage.setJSON(KEY_LAST_RESULT, { at: Date.now(), ok: okCount, fail: failCount, net: netCount, body: body });
   ctx.notify({ title: "网易云签到", body: body });
   return null;
 }
